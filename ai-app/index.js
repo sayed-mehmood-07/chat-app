@@ -39,6 +39,28 @@ app.use(express.urlencoded({
 
 app.use(express.json());
 
+let connecting = null;
+
+app.use(async (req, res, next) => {
+    if (!process.env.MONGO_URI) {
+        return res.status(500).send("MONGO_URI environment variable is missing.");
+    }
+    try {
+        if (mongoose.connection.readyState !== 1) {
+            connecting ??= mongoose.connect(process.env.MONGO_URI, {
+                serverSelectionTimeoutMS: 10000
+            });
+            await connecting;
+        }
+        connecting = null;
+        next();
+    } catch (error) {
+        connecting = null;
+        console.error("Database connection error:", error);
+        res.status(500).send("Database connection failed.");
+    }
+});
+
 // ======================================================
 // 3. SYSTEM PROMPT
 // ======================================================
@@ -254,30 +276,5 @@ if (process.env.NODE_ENV !== "production") {
         .catch((error) => {
             console.error("Database connection error:", error);
         });
-    }
-}
-
-// ======================================================
-// 12. VERCEL SERVERLESS EXPORT
-// ======================================================
-
-let connecting = null;
-
-export default async function handler(req, res) {
-    if (!uri) {
-        return res.status(500).send("MONGO_URI environment variable is missing.");
-    }
-
-    try {
-        if (mongoose.connection.readyState !== 1) {
-            connecting ??= mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
-            await connecting;
-            connecting = null;
-        }
-        return app(req, res);
-    } catch (error) {
-        connecting = null;
-        console.error("Vercel server error:", error);
-        return res.status(500).send("Database connection failed.");
     }
 }
