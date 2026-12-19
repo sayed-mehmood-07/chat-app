@@ -3,6 +3,7 @@ import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
 import express from "express";
+import ejs from "ejs";
 import mongoose from "mongoose";
 import { generateText } from "ai";
 import { google } from "@ai-sdk/google";
@@ -25,6 +26,7 @@ const app = express();
 // 2. EXPRESS CONFIGURATION
 // ======================================================
 
+app.engine("ejs", ejs.__express); // explicit import so Vercel bundles ejs
 app.set("view engine", "ejs");
 
 // Correct absolute views directory
@@ -39,6 +41,7 @@ app.use(express.urlencoded({
 
 app.use(express.json());
 
+// Connect to MongoDB on demand (needed for Vercel serverless)
 let connecting = null;
 
 app.use(async (req, res, next) => {
@@ -278,3 +281,9 @@ if (process.env.NODE_ENV !== "production") {
         });
     }
 }
+
+// ======================================================
+// 12. VERCEL SERVERLESS EXPORT
+// ======================================================
+
+export default app;
