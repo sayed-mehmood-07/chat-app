@@ -261,33 +261,23 @@ if (process.env.NODE_ENV !== "production") {
 // 12. VERCEL SERVERLESS EXPORT
 // ======================================================
 
-export default async function handler(req, res) {
+let connecting = null;
 
+export default async function handler(req, res) {
     if (!uri) {
-        return res.status(500).send(
-            "MONGO_URI environment variable is missing."
-        );
+        return res.status(500).send("MONGO_URI environment variable is missing.");
     }
 
     try {
-
         if (mongoose.connection.readyState !== 1) {
-
-            await mongoose.connect(uri, {
-                serverSelectionTimeoutMS: 10000
-            });
-
-            console.log("Connected to MongoDB.");
+            connecting ??= mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
+            await connecting;
+            connecting = null;
         }
-
         return app(req, res);
-
     } catch (error) {
-
+        connecting = null;
         console.error("Vercel server error:", error);
-
-        return res.status(500).send(
-            "Database connection failed."
-        );
+        return res.status(500).send("Database connection failed.");
     }
 }
