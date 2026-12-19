@@ -1,30 +1,50 @@
+
 import dotenv from "dotenv";
 import path from "path";
 import { fileURLToPath } from "url";
-
-// Always read the .env that sits next to index.js, wherever the command is run from
-dotenv.config({ path: path.join(path.dirname(fileURLToPath(import.meta.url)), ".env") });
 import express from "express";
 import mongoose from "mongoose";
 import { generateText } from "ai";
 import { google } from "@ai-sdk/google";
 
+// ======================================================
+// 1. PATH CONFIGURATION
+// ======================================================
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// Load environment variables from project root
+dotenv.config({
+    path: path.join(__dirname, ".env")
+});
+
 const app = express();
 
-// configs
+// ======================================================
+// 2. EXPRESS CONFIGURATION
+// ======================================================
+
 app.set("view engine", "ejs");
-app.use(express.static("public"));
+
+// Correct absolute views directory
+app.set("views", path.join(__dirname, "views"));
+
+// Correct absolute public directory
+app.use(express.static(path.join(__dirname, "public")));
+
 app.use(express.urlencoded({
     extended: true
 }));
 
-/* ------------------------------------------------------------------ */
-/* FEATURE 1: System prompt                                            */
-/* Gives the chatbot a role + rules. Sent with every request.          */
-/* Change this text to turn the bot into a coding tutor, recipe        */
-/* assistant, etc.                                                     */
-/* ------------------------------------------------------------------ */
+app.use(express.json());
+
+// ======================================================
+// 3. SYSTEM PROMPT
+// ======================================================
+
 const SYSTEM_PROMPT = `You are "Study Buddy", a friendly and patient study companion.
+
 Rules:
 - Explain things step by step in simple language, using small examples.
 - Keep answers short and clear (a few short paragraphs at most).
@@ -32,130 +52,242 @@ Rules:
 - Encourage the student, and never just give away homework answers without explaining why.
 - If a question is unrelated to studying or learning, politely steer the conversation back to learning.`;
 
-/* ------------------------------------------------------------------ */
-/* FEATURE 3: Model selector                                           */
-/* Whitelist of models the dropdown may choose from. The server only   */
-/* accepts ids found here, so a user can't send an arbitrary model.    */
-/* ------------------------------------------------------------------ */
+// ======================================================
+// 4. MODEL SELECTOR
+// ======================================================
+
 const MODELS = [
     { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash Lite" },
     { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
     { id: "gemini-2.5-flash-lite", label: "Gemini 2.5 Flash Lite" },
     { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
 ];
+
 const DEFAULT_MODEL = MODELS[0].id;
 
-// How many previous chats (question + answer pairs) are sent as memory.
-// Keeps the request small and cheap on very long conversations.
 const MEMORY_LIMIT = 20;
 
-// chatSchema
+// ======================================================
+// 5. MONGODB SCHEMA
+// ======================================================
+
 const chatSchema = new mongoose.Schema({
     user_prompt: {
         type: String,
         required: true,
         trim: true
     },
+
     ai_response: {
         type: String,
         trim: true
     },
-    // which model produced this answer (shown under the reply)
+
     model: {
         type: String,
         trim: true
     }
-}, {timestamps: true});
 
-const Chat = mongoose.model("chat", chatSchema);
+}, {
+    timestamps: true
+});
 
-/* ------------------------------------------------------------------ */
-/* FEATURE 2: Conversation memory                                      */
-/* Turn the saved chats into the `messages` array the AI SDK expects:  */
-/*   [{role:"user"}, {role:"assistant"}, {role:"user"}, ...]           */
-/* ------------------------------------------------------------------ */
+const Chat = mongoose.models.chat ||
+    mongoose.model("chat", chatSchema);
+
+// ======================================================
+// 6. CONVERSATION MEMORY
+// ======================================================
+
 function chatsToMessages(chats) {
     const messages = [];
+
     for (const c of chats) {
-        if (!c.ai_response) continue; // skip chats that never got an answer
-        messages.push({ role: "user", content: c.user_prompt });
-        messages.push({ role: "assistant", content: c.ai_response });
+        if (!c.ai_response) continue;
+
+        messages.push({
+            role: "user",
+            content: c.user_prompt
+        });
+
+        messages.push({
+            role: "assistant",
+            content: c.ai_response
+        });
     }
+
     return messages;
 }
 
-// api endpoints
-app.get("/", async (req, res)=>{
-    const chats = await Chat.find().sort({ createdAt: 1 });
+// ======================================================
+// 7. HOME ROUTE
+// ======================================================
 
-    // preselect the dropdown with the model used last time
-    const lastModel = chats.at(-1)?.model;
-    const selectedModel = MODELS.some(m => m.id === lastModel) ? lastModel : DEFAULT_MODEL;
+app.get("/", async (req, res) => {
+    try {
+        const chats = await Chat.find().sort({
+            createdAt: 1
+        });
 
-    res.render("home", {
-        chats,
-        models: MODELS,
-        selectedModel,
-        error: req.query.error ? "Sorry, the AI could not answer. Please try again." : null
+        const lastModel = chats.at(-1)?.model;
+
+        const selectedModel = MODELS.some(
+            m => m.id === lastModel
+        ) ? lastModel : DEFAULT_MODEL;
+
+        res.render("home", {
+            chats,
+            models: MODELS,
+            selectedModel,
+            error: req.query.error
+                ? "Sorry, the AI could not answer. Please try again."
+                : null
+        });
+
+    } catch (error) {
+        console.error("Home route error:", error);
+        res.status(500).send("Unable to load chat application.");
+    }
+});
+
+// ======================================================
+// 8. NEW CHAT ROUTE
+// ======================================================
+
+app.post("/new", async (req, res) => {
+
+    const prompt = (req.body.prompt || "").trim();
+
+    if (!prompt) {
+        return res.redirect("/");
+    }
+
+    const model = MODELS.some(
+        m => m.id === req.body.model
+    ) ? req.body.model : DEFAULT_MODEL;
+
+    try {
+
+        const previous = await Chat.find()
+            .sort({ createdAt: -1 })
+            .limit(MEMORY_LIMIT);
+
+        previous.reverse();
+
+        const messages = [
+            ...chatsToMessages(previous),
+            {
+                role: "user",
+                content: prompt
+            }
+        ];
+
+        const { text } = await generateText({
+            model: google(model),
+            instructions: SYSTEM_PROMPT,
+            messages: messages
+        });
+
+        await Chat.create({
+            user_prompt: prompt,
+            ai_response: text,
+            model: model
+        });
+
+        res.redirect("/");
+
+    } catch (error) {
+
+        console.error(
+            "Error while generating response:",
+            error
+        );
+
+        res.redirect("/?error=1");
+    }
+});
+
+// ======================================================
+// 9. HEALTH CHECK
+// ======================================================
+
+app.get("/health", (req, res) => {
+    res.json({
+        status: "OK",
+        database: mongoose.connection.readyState === 1
+            ? "Connected"
+            : "Disconnected"
     });
 });
 
-app.post("/new", async (req, res) => {
-  const prompt = (req.body.prompt || "").trim();
-  if (!prompt) return res.redirect("/");
-
-  // FEATURE 3: use the model picked in the dropdown (validated against whitelist)
-  const model = MODELS.some(m => m.id === req.body.model) ? req.body.model : DEFAULT_MODEL;
-
-  try {
-    // FEATURE 2: load the previous chats from the database (oldest -> newest)
-    const previous = await Chat.find().sort({ createdAt: -1 }).limit(MEMORY_LIMIT);
-    previous.reverse();
-
-    // old conversation + the new prompt as the last user message
-    const messages = [
-      ...chatsToMessages(previous),
-      { role: "user", content: prompt }
-    ];
-
-    const { text } = await generateText({
-      model: google(model),          // FEATURE 3: selected model
-      instructions: SYSTEM_PROMPT,   // FEATURE 1: system prompt
-      messages: messages,            // FEATURE 2: memory (replaces `prompt`)
-    });
-
-    await Chat.create({ user_prompt: prompt, ai_response: text, model });
-    res.redirect("/");
-  } catch (e) {
-    console.error(`Error while generating the response.\nError: ${e}`);
-    res.redirect("/?error=1");
-  }
-})
-
-function runApp() {
-    app.listen(3000, ()=>console.log("Server is running at: http://localhost:3000"));
-}
-
+// ======================================================
+// 10. MONGODB CONNECTION
+// ======================================================
 
 const uri = process.env.MONGO_URI;
 
 if (!uri) {
-    console.error("MONGO_URI is missing. Create a .env file next to index.js with: MONGO_URI=mongodb+srv://USER:PASSWORD@cluster.mongodb.net/chatapp");
-    process.exit(1);
-}
-if (/<|>|YOUR_DB_PASSWORD/.test(uri)) {
-    console.error("MONGO_URI still has a placeholder (<db_password> / YOUR_DB_PASSWORD).\nReplace it with the real password of your Atlas database user (without < >), then save .env and restart.");
-    process.exit(1);
+    console.error("MONGO_URI is missing.");
 }
 
-mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 }).then(()=>{
-    console.log("connected to the database.");
-    runApp();
-}).catch((e)=>{
-    console.error(`Error while connection to the database.\nError: ${e}`);
-    if (/bad auth|authentication failed/i.test(String(e))) {
-        console.error("-> Wrong username or password. In Atlas > Database Access, reset the user's password and update MONGO_URI (use letters and numbers only).");
-    } else if (/ENOTFOUND|ETIMEDOUT|timed out|Server selection/i.test(String(e))) {
-        console.error("-> Cannot reach Atlas. In Atlas > Network Access, add your IP address (or 0.0.0.0/0 for testing), and check your internet connection.");
+// ======================================================
+// 11. LOCAL DEVELOPMENT SERVER
+// ======================================================
+
+if (process.env.NODE_ENV !== "production") {
+
+    if (!uri) {
+        console.error("Cannot start: MONGO_URI is missing.");
+    } else {
+        mongoose.connect(uri, {
+            serverSelectionTimeoutMS: 10000
+        })
+        .then(() => {
+            console.log("Connected to the database.");
+
+            app.listen(process.env.PORT || 3000, () => {
+                console.log(
+                    `Server running on port ${process.env.PORT || 3000}`
+                );
+            });
+        })
+        .catch((error) => {
+            console.error("Database connection error:", error);
+        });
     }
-});
+}
+
+// ======================================================
+// 12. VERCEL SERVERLESS EXPORT
+// ======================================================
+
+export default async function handler(req, res) {
+
+    if (!uri) {
+        return res.status(500).send(
+            "MONGO_URI environment variable is missing."
+        );
+    }
+
+    try {
+
+        if (mongoose.connection.readyState !== 1) {
+
+            await mongoose.connect(uri, {
+                serverSelectionTimeoutMS: 10000
+            });
+
+            console.log("Connected to MongoDB.");
+        }
+
+        return app(req, res);
+
+    } catch (error) {
+
+        console.error("Vercel server error:", error);
+
+        return res.status(500).send(
+            "Database connection failed."
+        );
+    }
+}
